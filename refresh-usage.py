@@ -9,6 +9,7 @@ import time
 
 CLAUDE_CLI = os.path.expanduser("~/.local/bin/claude")
 STATUS_FILE = os.path.expanduser("~/.claude/usage-status.json")
+LOCK_FILE = STATUS_FILE + ".refreshing"
 TIMEOUT = 15
 
 
@@ -69,9 +70,24 @@ def main():
     except ChildProcessError:
         pass
 
-    os.close(master_fd)
-    print("ok" if updated else "timeout")
+    try:
+        os.close(master_fd)
+    except OSError:
+        pass
+
+    # Remove lock file
+    try:
+        os.unlink(LOCK_FILE)
+    except OSError:
+        pass
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        # Always clean up lock
+        try:
+            os.unlink(LOCK_FILE)
+        except OSError:
+            pass

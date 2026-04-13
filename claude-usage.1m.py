@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """SwiftBar plugin — Claude Code usage monitor.
 
-Shows 5-hour window usage percentage. Account-wide (all devices).
-When window is exhausted (100%), shows estimated API cost.
-Auto-refreshes by spawning a brief interactive Claude session via PTY.
+Shows 5-hour rate limit window. Reads cached status instantly,
+kicks off background refresh when data is stale.
 
 <swiftbar.hideAbout>true</swiftbar.hideAbout>
 <swiftbar.hideRunInTerminal>true</swiftbar.hideRunInTerminal>
@@ -12,50 +11,14 @@ Auto-refreshes by spawning a brief interactive Claude session via PTY.
 
 import json
 import os
-import pty
-import signal
+import subprocess
 import sys
-import time
 from datetime import datetime, timezone
-from pathlib import Path
 
 STATUS_FILE = os.path.expanduser("~/.claude/usage-status.json")
-CLAUDE_PROJECTS_DIR = os.path.expanduser("~/.claude/projects")
-CLAUDE_CLI = os.path.expanduser("~/.local/bin/claude")
-
-# Pricing per million tokens (May 2025)
-PRICING = {
-    "opus": {"input": 15.0, "output": 75.0, "cache_write": 18.75, "cache_read": 1.50},
-    "sonnet": {"input": 3.0, "output": 15.0, "cache_write": 3.75, "cache_read": 0.30},
-    "haiku": {"input": 0.80, "output": 4.0, "cache_write": 1.0, "cache_read": 0.08},
-}
-
-AUTO_REFRESH_STALE_MINUTES = 5  # auto-refresh if data older than this
-
-
-def classify_model(model_str):
-    if not model_str:
-        return "opus"
-    m = model_str.lower()
-    if "sonnet" in m:
-        return "sonnet"
-    if "haiku" in m:
-        return "haiku"
-    return "opus"
-
-
-def fmt_cost(c):
-    if c >= 0.01:
-        return f"${c:.2f}"
-    return f"${c:.3f}"
-
-
-def fmt_tokens(n):
-    if n >= 1_000_000:
-        return f"{n / 1_000_000:.1f}M"
-    if n >= 1_000:
-        return f"{n / 1_000:.1f}K"
-    return str(n)
+LOCK_FILE = STATUS_FILE + ".refreshing"
+REFRESH_SCRIPT = os.path.expanduser("~/.claude/hooks/refresh-usage.py")
+STALE_MINUTES = 2
 
 
 def color_for_pct(pct):
@@ -64,6 +27,10 @@ def color_for_pct(pct):
     if pct >= 50:
         return "#FF9500"
     return "#34C759"
+
+
+def fmt_cost(c):
+    return f"${c:.2f}" if c >= 0.01 else f"${c:.3f}"
 
 
 def load_status():
@@ -87,157 +54,75 @@ def get_age_minutes(status):
 
 def fmt_age(minutes):
     if minutes is None:
-        return "sconosciuto"
+        return "?"
     if minutes < 1:
         return "ora"
     if minutes < 60:
-        return f"{int(minutes)} min fa"
+        return f"{int(minutes)}min fa"
     hours = minutes / 60
-    if hours < 24:
-        return f"{int(hours)}h fa"
-    return f"{int(hours / 24)}g fa"
+    return f"{int(hours)}h fa" if hours < 24 else f"{int(hours / 24)}g fa"
 
 
-def refresh_via_pty(timeout=15):
-    """Spawn a brief interactive Claude session via PTY to trigger statusLine hook."""
-    if not os.path.isfile(CLAUDE_CLI):
-        return False
-
-    try:
-        initial_mtime = os.path.getmtime(STATUS_FILE)
-    except OSError:
-        initial_mtime = 0
-
-    child_pid, master_fd = pty.fork()
-
-    if child_pid == 0:
-        os.execv(CLAUDE_CLI, [CLAUDE_CLI])
-        os._exit(1)
-
-    start = time.time()
-    updated = False
-
-    while time.time() - start < timeout:
-        time.sleep(1)
+def start_background_refresh():
+    """Launch PTY refresh in background (non-blocking)."""
+    if not os.path.isfile(REFRESH_SCRIPT):
+        return
+    # Don't start if already refreshing
+    if os.path.isfile(LOCK_FILE):
         try:
-            while True:
-                try:
-                    os.read(master_fd, 4096)
-                except OSError:
-                    break
-        except Exception:
-            pass
-        try:
-            if os.path.getmtime(STATUS_FILE) > initial_mtime:
-                updated = True
-                break
+            age = (datetime.now().timestamp() - os.path.getmtime(LOCK_FILE))
+            if age < 30:  # lock is fresh, refresh in progress
+                return
+            # Stale lock, remove it
+            os.unlink(LOCK_FILE)
         except OSError:
             pass
-
     try:
-        os.write(master_fd, b"/exit\n")
-        time.sleep(0.5)
+        with open(LOCK_FILE, "w") as f:
+            f.write(str(os.getpid()))
+        subprocess.Popen(
+            [sys.executable, REFRESH_SCRIPT],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
     except OSError:
         pass
 
+
+def fmt_reset(resets_at):
+    if not resets_at:
+        return "", ""
     try:
-        os.kill(child_pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    try:
-        os.waitpid(child_pid, 0)
-    except ChildProcessError:
-        pass
-
-    try:
-        os.close(master_fd)
-    except OSError:
-        pass
-
-    return updated
-
-
-def calculate_api_cost_after(timestamp_epoch):
-    if not timestamp_epoch or not os.path.isdir(CLAUDE_PROJECTS_DIR):
-        return 0.0, 0, 0
-
-    cutoff = datetime.fromtimestamp(timestamp_epoch, tz=timezone.utc)
-    total_cost = 0.0
-    total_input = 0
-    total_output = 0
-
-    for jsonl_path in Path(CLAUDE_PROJECTS_DIR).rglob("*.jsonl"):
-        try:
-            with open(jsonl_path) as f:
-                for line in f:
-                    if '"type": "assistant"' not in line:
-                        continue
-                    try:
-                        record = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    ts_str = record.get("timestamp")
-                    if not ts_str:
-                        continue
-                    try:
-                        ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-                    except (ValueError, TypeError):
-                        continue
-                    if ts <= cutoff:
-                        continue
-                    msg = record.get("message") or {}
-                    usage = msg.get("usage") or {}
-                    model_family = classify_model(msg.get("model"))
-                    pricing = PRICING.get(model_family, PRICING["opus"])
-                    inp = usage.get("input_tokens", 0)
-                    out = usage.get("output_tokens", 0)
-                    cw = usage.get("cache_creation_input_tokens", 0)
-                    cr = usage.get("cache_read_input_tokens", 0)
-                    cost = (
-                        inp * pricing["input"] / 1_000_000
-                        + out * pricing["output"] / 1_000_000
-                        + cw * pricing["cache_write"] / 1_000_000
-                        + cr * pricing["cache_read"] / 1_000_000
-                    )
-                    total_cost += cost
-                    total_input += inp + cw + cr
-                    total_output += out
-        except OSError:
-            continue
-
-    return total_cost, total_input, total_output
-
-
-def print_footer(status):
-    print("---")
-    updated = status.get("updated_at", "") if status else ""
-    if updated:
-        age = get_age_minutes(status)
-        age_str = fmt_age(age)
-        try:
-            upd_dt = datetime.fromisoformat(updated)
-            upd_local = upd_dt.astimezone()
-            print(f"Aggiornato: {upd_local.strftime('%H:%M')} ({age_str}) | size=11 color=gray")
-        except (ValueError, TypeError):
-            pass
-    print("Aggiorna ora | refresh=true")
+        reset_time = datetime.fromtimestamp(resets_at)
+        reset_str = reset_time.strftime("%H:%M")
+        remaining = (reset_time - datetime.now()).total_seconds()
+        if remaining > 0:
+            hours = int(remaining // 3600)
+            mins = int((remaining % 3600) // 60)
+            rem_str = f"{hours}h {mins}m" if hours > 0 else f"{mins}m"
+        else:
+            rem_str = ""
+        return reset_str, rem_str
+    except (OSError, ValueError):
+        return "", ""
 
 
 def main():
     status = load_status()
     age = get_age_minutes(status) if status else None
 
-    # Auto-refresh if data is stale
-    if status is None or (age is not None and age > AUTO_REFRESH_STALE_MINUTES):
-        refresh_via_pty(timeout=15)
-        status = load_status()
-        age = get_age_minutes(status) if status else None
+    # Kick off background refresh if stale
+    if status is None or (age is not None and age > STALE_MINUTES):
+        start_background_refresh()
 
+    # No data at all
     if not status:
         print("\U0001f9e0 --")
         print("---")
-        print("Nessun dato disponibile | size=13")
-        print_footer(None)
+        print("Caricamento... | size=13")
+        print("---")
+        print("Aggiorna | refresh=true")
         return
 
     five_pct = status.get("five_hour_pct")
@@ -245,70 +130,55 @@ def main():
     resets_at = status.get("resets_at")
     session_cost = status.get("session_cost", 0)
 
-    is_stale = age is not None and age > 60
+    is_stale = age is not None and age > STALE_MINUTES
     stale_suffix = " \u25CB" if is_stale else ""
 
-    reset_str = ""
-    reset_remaining = ""
-    if resets_at:
-        try:
-            reset_time = datetime.fromtimestamp(resets_at)
-            reset_str = reset_time.strftime("%H:%M")
-            remaining = (reset_time - datetime.now()).total_seconds()
-            if remaining > 0:
-                hours = int(remaining // 3600)
-                mins = int((remaining % 3600) // 60)
-                reset_remaining = f"{hours}h {mins}m" if hours > 0 else f"{mins}m"
-        except (OSError, ValueError):
-            pass
+    reset_str, reset_remaining = fmt_reset(resets_at)
+    reset_line = ""
+    if reset_str:
+        reset_line = f"Reset: {reset_str}"
+        if reset_remaining:
+            reset_line += f" (tra {reset_remaining})"
 
+    # No percentage yet
     if five_pct is None:
-        print("\U0001f9e0 ...")
+        print(f"\U0001f9e0 \u2713{stale_suffix} | color=#34C759")
         print("---")
-        print("In attesa dei dati rate limit... | size=13")
-        print_footer(status)
-        return
-
-    if five_pct >= 100:
-        api_cost, api_in, api_out = calculate_api_cost_after(resets_at - 5 * 3600 if resets_at else 0)
-        cost_display = fmt_cost(api_cost) if api_cost > 0 else fmt_cost(session_cost)
-        print(f"\U0001f9e0 {cost_display}{stale_suffix} | color=#FF3B30")
+        print("Consumo account | size=11 color=gray")
         print("---")
-        print("Consumo account (tutti i dispositivi) | size=11 color=gray")
+        print("Stato: attivo | size=14 color=#34C759")
+        if reset_line:
+            print(f"{reset_line} | size=12")
+    elif five_pct >= 100:
+        cost_str = fmt_cost(session_cost) if session_cost else "100%"
+        print(f"\U0001f9e0 {cost_str}{stale_suffix} | color=#FF3B30")
+        print("---")
+        print("Consumo account | size=11 color=gray")
         print("---")
         print("Finestra 5h esaurita | size=14 color=#FF3B30")
-        if api_cost > 0:
-            print(f"Costo API: {fmt_cost(api_cost)} ({fmt_tokens(api_in)} in, {fmt_tokens(api_out)} out) | size=12 font=Menlo")
-        if reset_str:
-            reset_info = f"Reset: {reset_str}"
-            if reset_remaining:
-                reset_info += f" (tra {reset_remaining})"
-            print(f"{reset_info} | size=12")
-        if seven_pct is not None:
-            print("---")
-            print(f"Finestra 7 giorni: {seven_pct:.0f}% | size=12")
-        print_footer(status)
-        return
+        if reset_line:
+            print(f"{reset_line} | size=12")
+    else:
+        color = color_for_pct(five_pct)
+        print(f"\U0001f9e0 {five_pct:.0f}%{stale_suffix} | color={color}")
+        print("---")
+        print("Consumo account | size=11 color=gray")
+        print("---")
+        print(f"Finestra 5 ore: {five_pct:.0f}% | size=14 color={color}")
+        if reset_line:
+            print(f"{reset_line} | size=12")
 
-    color = color_for_pct(five_pct)
-    print(f"\U0001f9e0 {five_pct:.0f}%{stale_suffix} | color={color}")
-    print("---")
-    print("Consumo account (tutti i dispositivi) | size=11 color=gray")
-    print("---")
-    print(f"Finestra 5 ore: {five_pct:.0f}% | size=14 color={color}")
-    if reset_str:
-        reset_info = f"Reset: {reset_str}"
-        if reset_remaining:
-            reset_info += f" (tra {reset_remaining})"
-        print(f"{reset_info} | size=12")
     if seven_pct is not None:
         print("---")
-        seven_color = color_for_pct(seven_pct)
-        print(f"Finestra 7 giorni: {seven_pct:.0f}% | size=13 color={seven_color}")
-    if session_cost:
-        print("---")
-        print(f"Costo sessione: {fmt_cost(session_cost)} | size=12 font=Menlo")
-    print_footer(status)
+        print(f"Finestra 7 giorni: {seven_pct:.0f}% | size=13 color={color_for_pct(seven_pct)}")
+
+    # Footer
+    print("---")
+    if age is not None:
+        print(f"Aggiornato: {fmt_age(age)} | size=11 color=gray")
+    if is_stale:
+        print("Aggiornamento in corso... | size=11 color=gray")
+    print("Aggiorna | refresh=true")
 
 
 if __name__ == "__main__":
