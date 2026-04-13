@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """SwiftBar plugin — Claude Code usage monitor.
 
-Shows 5-hour rate limit window. Reads cached status instantly,
-kicks off background refresh when data is stale.
+Every 5 minutes, spawns a brief Claude session via PTY to get
+fresh rate_limits data. Displays instantly from cache between refreshes.
 
 <swiftbar.hideAbout>true</swiftbar.hideAbout>
 <swiftbar.hideRunInTerminal>true</swiftbar.hideRunInTerminal>
@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 STATUS_FILE = os.path.expanduser("~/.claude/usage-status.json")
 LOCK_FILE = STATUS_FILE + ".refreshing"
 REFRESH_SCRIPT = os.path.expanduser("~/.claude/hooks/refresh-usage.py")
-STALE_MINUTES = 2
+STALE_MINUTES = 5
 
 
 def color_for_pct(pct):
@@ -63,31 +63,40 @@ def fmt_age(minutes):
     return f"{int(hours)}h fa" if hours < 24 else f"{int(hours / 24)}g fa"
 
 
+def is_refresh_running():
+    """Check if a refresh is already in progress."""
+    if not os.path.isfile(LOCK_FILE):
+        return False
+    try:
+        age = datetime.now().timestamp() - os.path.getmtime(LOCK_FILE)
+        if age > 60:  # stale lock, clean up
+            os.unlink(LOCK_FILE)
+            return False
+        return True
+    except OSError:
+        return False
+
+
 def start_background_refresh():
     """Launch PTY refresh in background (non-blocking)."""
     if not os.path.isfile(REFRESH_SCRIPT):
         return
-    # Don't start if already refreshing
-    if os.path.isfile(LOCK_FILE):
-        try:
-            age = (datetime.now().timestamp() - os.path.getmtime(LOCK_FILE))
-            if age < 30:  # lock is fresh, refresh in progress
-                return
-            # Stale lock, remove it
-            os.unlink(LOCK_FILE)
-        except OSError:
-            pass
+    if is_refresh_running():
+        return
     try:
         with open(LOCK_FILE, "w") as f:
             f.write(str(os.getpid()))
         subprocess.Popen(
-            [sys.executable, REFRESH_SCRIPT],
+            ["/usr/bin/env", "python3", REFRESH_SCRIPT],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
     except OSError:
-        pass
+        try:
+            os.unlink(LOCK_FILE)
+        except OSError:
+            pass
 
 
 def fmt_reset(resets_at):
@@ -112,15 +121,21 @@ def main():
     status = load_status()
     age = get_age_minutes(status) if status else None
 
-    # Kick off background refresh if stale
-    if status is None or (age is not None and age > STALE_MINUTES):
+    # Kick off background refresh if stale or no data
+    if status is None or age is None or age > STALE_MINUTES:
         start_background_refresh()
 
     # No data at all
     if not status:
-        print("\U0001f9e0 --")
-        print("---")
-        print("Caricamento... | size=13")
+        refreshing = is_refresh_running()
+        if refreshing:
+            print("\U0001f9e0 ...")
+            print("---")
+            print("Primo caricamento in corso... | size=13")
+        else:
+            print("\U0001f9e0 --")
+            print("---")
+            print("Nessun dato | size=13")
         print("---")
         print("Aggiorna | refresh=true")
         return
@@ -131,7 +146,8 @@ def main():
     session_cost = status.get("session_cost", 0)
 
     is_stale = age is not None and age > STALE_MINUTES
-    stale_suffix = " \u25CB" if is_stale else ""
+    refreshing = is_refresh_running()
+    stale_suffix = " \u21BB" if refreshing else (" \u25CB" if is_stale else "")
 
     reset_str, reset_remaining = fmt_reset(resets_at)
     reset_line = ""
@@ -176,8 +192,8 @@ def main():
     print("---")
     if age is not None:
         print(f"Aggiornato: {fmt_age(age)} | size=11 color=gray")
-    if is_stale:
-        print("Aggiornamento in corso... | size=11 color=gray")
+    if refreshing:
+        print("Aggiornamento in corso... | size=11 color=#FF9500")
     print("Aggiorna | refresh=true")
 
 

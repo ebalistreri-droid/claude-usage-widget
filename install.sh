@@ -44,8 +44,8 @@ chmod +x "$HOME/.claude/hooks/refresh-usage.py"
 # 3. Copy SwiftBar plugin
 echo "[3/6] Copiando plugin SwiftBar..."
 mkdir -p "$HOME/Library/Application Support/SwiftBar/Plugins"
-cp "$SCRIPT_DIR/claude-usage.1m.py" "$HOME/Library/Application Support/SwiftBar/Plugins/"
-chmod +x "$HOME/Library/Application Support/SwiftBar/Plugins/claude-usage.1m.py"
+cp "$SCRIPT_DIR/claude-usage.5m.py" "$HOME/Library/Application Support/SwiftBar/Plugins/"
+chmod +x "$HOME/Library/Application Support/SwiftBar/Plugins/claude-usage.5m.py"
 
 # 4. Merge statusLine config into settings.json
 echo "[4/6] Configurando statusLine in settings.json..."
@@ -59,7 +59,7 @@ hook_path = os.path.expanduser("~/.claude/hooks/statusline-widget.py")
 statusline_config = {
     "type": "command",
     "command": f"python3 {hook_path}",
-    "refreshInterval": 30
+    "refreshInterval": 10
 }
 
 if os.path.isfile(settings_path):
@@ -102,4 +102,4 @@ echo ""
 echo "    claude"
 echo ""
 echo "Accetta il dialogo di workspace trust, poi il widget si"
-echo "aggiornera automaticamente ogni minuto."
+echo "aggiornera automaticamente ogni 5 minuti."
